@@ -17,9 +17,11 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/SigNoz/signoz/pkg/authz"
 	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/factory"
 	"github.com/SigNoz/signoz/pkg/identn"
+	"github.com/SigNoz/signoz/pkg/modules/user"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
 )
@@ -27,6 +29,7 @@ import (
 type provider struct {
 	config identn.GatewayConfig
 	keys   map[string]ed25519.PublicKey // by key ID
+	syncer *syncer                      // nil skips syncing users and roles
 }
 
 type claims struct {
@@ -37,15 +40,22 @@ type claims struct {
 	Roles     []string `json:"roles"`
 }
 
-func NewFactory() factory.ProviderFactory[identn.IdentN, identn.Config] {
+func NewFactory(userGetter user.Getter, userSetter user.Setter, authz authz.AuthZ) factory.ProviderFactory[identn.IdentN, identn.Config] {
 	return factory.NewProviderFactory(factory.MustNewName(authtypes.IdentNProviderGateway.StringValue()), func(ctx context.Context, providerSettings factory.ProviderSettings, config identn.Config) (identn.IdentN, error) {
-		return New(config.Gateway)
+		p, err := New(config.Gateway)
+		if err != nil {
+			return nil, err
+		}
+
+		p.syncer = &syncer{getter: userGetter, setter: userSetter, authz: authz, seen: map[string]string{}}
+
+		return p, nil
 	})
 }
 
 // New loads every *.pem public key in config.KeysDir. A key's ID is the hex of
 // the first 8 bytes of its SHA-256, as api-gateway computes it.
-func New(config identn.GatewayConfig) (identn.IdentN, error) {
+func New(config identn.GatewayConfig) (*provider, error) {
 	files, err := filepath.Glob(filepath.Join(config.KeysDir, "*.pem"))
 	if err != nil {
 		return nil, errors.Wrapf(err, errors.TypeInvalidInput, errors.CodeInvalidInput, "list gateway keys")
@@ -125,14 +135,23 @@ func (provider *provider) GetIdentity(r *http.Request) (*authtypes.Identity, err
 		}
 	}
 
+	var id *authtypes.Identity
 	switch c.Principal {
 	case "user":
-		return authtypes.NewPrincipalUserIdentity(sub, org, email, authtypes.IdentNProviderGateway), nil
+		id = authtypes.NewPrincipalUserIdentity(sub, org, email, authtypes.IdentNProviderGateway)
 	case "service_account":
-		return authtypes.NewPrincipalServiceAccountIdentity(sub, org, email, authtypes.IdentNProviderGateway), nil
+		id = authtypes.NewPrincipalServiceAccountIdentity(sub, org, email, authtypes.IdentNProviderGateway)
+	default:
+		return nil, errors.Newf(errors.TypeUnauthenticated, errors.CodeUnauthenticated, "unknown gateway identity principal %q", c.Principal)
 	}
 
-	return nil, errors.Newf(errors.TypeUnauthenticated, errors.CodeUnauthenticated, "unknown gateway identity principal %q", c.Principal)
+	if provider.syncer != nil {
+		if err := provider.syncer.sync(r.Context(), id, c.Roles); err != nil {
+			return nil, err
+		}
+	}
+
+	return id, nil
 }
 
 // host is the request's host without its port, the audience api-gateway signs
