@@ -34,7 +34,8 @@ type Server struct {
 	config        authz.Config
 	settings      factory.ScopedProviderSettings
 	openfgaSchema []openfgapkgtransformer.ModuleFile
-	openfgaServer *openfgapkgserver.Server
+	openfgaServer service
+	storeName     string
 	storeID       string
 	modelID       string
 	mtx           sync.RWMutex
@@ -45,22 +46,36 @@ type Server struct {
 func NewOpenfgaServer(ctx context.Context, settings factory.ProviderSettings, config authz.Config, sqlstore sqlstore.SQLStore, openfgaSchema []openfgapkgtransformer.ModuleFile, openfgaDataStore storage.OpenFGADatastore) (*Server, error) {
 	scopedProviderSettings := factory.NewScopedProviderSettings(settings, "github.com/SigNoz/signoz/pkg/authz/openfgaauthz")
 
-	// setup the openfga server
-	opts := []openfgapkgserver.OpenFGAServiceV1Option{
-		openfgapkgserver.WithDatastore(openfgaDataStore),
-		openfgapkgserver.WithLogger(NewLogger(scopedProviderSettings.Logger())),
-		openfgapkgserver.WithContextPropagationToDatastore(true),
-	}
-	openfgaServer, err := openfgapkgserver.NewServerWithOpts(opts...)
-	if err != nil {
-		scopedProviderSettings.Logger().DebugContext(ctx, "failed to create authz server")
-		return nil, err
+	var openfgaServer service
+	storeName := openfgaDefaultStore.StringValue()
+	if gateway := config.OpenFGA.Gateway; gateway.Address != "" {
+		remote, err := newRemote(gateway)
+		if err != nil {
+			return nil, err
+		}
+
+		openfgaServer, storeName = remote, gateway.Store
+	} else {
+		// setup the openfga server
+		opts := []openfgapkgserver.OpenFGAServiceV1Option{
+			openfgapkgserver.WithDatastore(openfgaDataStore),
+			openfgapkgserver.WithLogger(NewLogger(scopedProviderSettings.Logger())),
+			openfgapkgserver.WithContextPropagationToDatastore(true),
+		}
+		embedded, err := openfgapkgserver.NewServerWithOpts(opts...)
+		if err != nil {
+			scopedProviderSettings.Logger().DebugContext(ctx, "failed to create authz server")
+			return nil, err
+		}
+
+		openfgaServer = embedded
 	}
 
 	return &Server{
 		config:        config,
 		settings:      scopedProviderSettings,
 		openfgaServer: openfgaServer,
+		storeName:     storeName,
 		openfgaSchema: openfgaSchema,
 		mtx:           sync.RWMutex{},
 		stopChan:      make(chan struct{}),
@@ -69,7 +84,7 @@ func NewOpenfgaServer(ctx context.Context, settings factory.ProviderSettings, co
 }
 
 func (server *Server) Start(ctx context.Context) error {
-	storeID, err := server.getOrCreateStore(ctx, openfgaDefaultStore.StringValue())
+	storeID, err := server.getOrCreateStore(ctx, server.storeName)
 	if err != nil {
 		return err
 	}
