@@ -420,6 +420,16 @@ identn:
   impersonation:
     # toggle impersonation identN, when enabled, all requests will impersonate the root user
     enabled: false
+  gateway:
+    # toggle the identN that trusts the identity an auth proxy (such as SigNoz Cloud's api-gateway) signs;
+    # tokenizer and apikey must be disabled with it, as the proxy checks tokens and API keys
+    enabled: false
+    # header carrying the signed identity token
+    header: X-Signoz-Identity
+    # directory of PEM Ed25519 public keys the proxy signs with
+    keys_dir: /etc/signoz/gateway-keys
+    # expected token issuer
+    issuer: api-gateway
 
 ##################### Service Account #####################
 serviceaccount:
