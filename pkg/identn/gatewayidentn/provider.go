@@ -21,6 +21,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/factory"
 	"github.com/SigNoz/signoz/pkg/identn"
+	"github.com/SigNoz/signoz/pkg/modules/serviceaccount"
 	"github.com/SigNoz/signoz/pkg/modules/user"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
@@ -40,14 +41,14 @@ type claims struct {
 	Roles     []string `json:"roles"`
 }
 
-func NewFactory(userGetter user.Getter, userSetter user.Setter, authz authz.AuthZ) factory.ProviderFactory[identn.IdentN, identn.Config] {
+func NewFactory(userGetter user.Getter, userSetter user.Setter, authz authz.AuthZ, sas serviceaccount.Module) factory.ProviderFactory[identn.IdentN, identn.Config] {
 	return factory.NewProviderFactory(factory.MustNewName(authtypes.IdentNProviderGateway.StringValue()), func(ctx context.Context, providerSettings factory.ProviderSettings, config identn.Config) (identn.IdentN, error) {
 		p, err := New(config.Gateway)
 		if err != nil {
 			return nil, err
 		}
 
-		p.syncer = &syncer{getter: userGetter, setter: userSetter, authz: authz, seen: map[string]string{}}
+		p.syncer = &syncer{getter: userGetter, setter: userSetter, authz: authz, sas: sas, seen: map[string]string{}}
 
 		return p, nil
 	})

@@ -5,13 +5,17 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/SigNoz/signoz/pkg/authz"
 	"github.com/SigNoz/signoz/pkg/errors"
+	"github.com/SigNoz/signoz/pkg/modules/serviceaccount"
 	"github.com/SigNoz/signoz/pkg/modules/user"
 	"github.com/SigNoz/signoz/pkg/types"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/types/coretypes"
+	"github.com/SigNoz/signoz/pkg/types/serviceaccounttypes"
+	"github.com/SigNoz/signoz/pkg/valuer"
 )
 
 // syncer keeps the users table and OpenFGA in line with the identities
@@ -21,18 +25,19 @@ type syncer struct {
 	getter user.Getter
 	setter user.Setter
 	authz  authz.AuthZ
+	sas    serviceaccount.Module
 
 	mu   sync.Mutex
-	seen map[string]string // user ID to the roles last synced
+	seen map[string]string // user or service account ID to the roles last synced
 }
 
-// sync creates the user on first sight, with the token's ID, and makes its
-// roles match the token's.
-// shortcut: service accounts are not synced yet; add them when api-gateway serves service accounts.
+// sync creates the user or service account on first sight, with the token's
+// ID, and makes its roles match the token's.
 // shortcut: the org must already exist (migrated tenants); create it here once api-gateway's register flow lands.
 func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []string) error {
-	if id.Principal != authtypes.PrincipalUser {
-		return nil
+	subject := id.UserID.StringValue()
+	if id.Principal == authtypes.PrincipalServiceAccount {
+		subject = id.ServiceAccountID.StringValue()
 	}
 
 	roles = slices.Clone(roles)
@@ -40,18 +45,20 @@ func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []strin
 	key := strings.Join(roles, ",")
 
 	s.mu.Lock()
-	done := s.seen[id.UserID.StringValue()] == key
+	done := s.seen[subject] == key
 	s.mu.Unlock()
 	if done {
 		return nil
 	}
 
-	_, err := s.getter.GetUserByOrgIDAndID(ctx, id.OrgID, id.UserID)
-	switch {
-	case err == nil:
-		err = s.updateRoles(ctx, id, roles)
-	case errors.Ast(err, errors.TypeNotFound):
-		err = s.create(ctx, id, roles)
+	var err error
+	switch id.Principal {
+	case authtypes.PrincipalUser:
+		err = s.syncUser(ctx, id, roles)
+	case authtypes.PrincipalServiceAccount:
+		err = s.syncServiceAccount(ctx, id, roles)
+	default:
+		return nil
 	}
 
 	if err != nil {
@@ -59,10 +66,22 @@ func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []strin
 	}
 
 	s.mu.Lock()
-	s.seen[id.UserID.StringValue()] = key
+	s.seen[subject] = key
 	s.mu.Unlock()
 
 	return nil
+}
+
+func (s *syncer) syncUser(ctx context.Context, id *authtypes.Identity, roles []string) error {
+	_, err := s.getter.GetUserByOrgIDAndID(ctx, id.OrgID, id.UserID)
+	switch {
+	case err == nil:
+		return s.updateRoles(ctx, id, roles)
+	case errors.Ast(err, errors.TypeNotFound):
+		return s.create(ctx, id, roles)
+	}
+
+	return err
 }
 
 func (s *syncer) create(ctx context.Context, id *authtypes.Identity, roles []string) error {
@@ -105,4 +124,52 @@ func (s *syncer) updateRoles(ctx context.Context, id *authtypes.Identity, roles 
 	}
 
 	return s.setter.UpdateUserRoles(ctx, id.OrgID, id.UserID, roles)
+}
+
+// syncServiceAccount creates the service account on first sight and sets its
+// roles through the module, which grants and revokes them in OpenFGA.
+// shortcut: a SigNoz service account with the same active name and another ID blocks the create; copy service accounts with their IDs before api-gateway serves them.
+func (s *syncer) syncServiceAccount(ctx context.Context, id *authtypes.Identity, roles []string) error {
+	sa, err := s.sas.GetWithRoles(ctx, id.OrgID, id.ServiceAccountID)
+	if err != nil && errors.Ast(err, errors.TypeNotFound) {
+		created := &serviceaccounttypes.ServiceAccount{
+			Identifiable: types.Identifiable{ID: id.ServiceAccountID},
+			CreatedAt:    time.Now(),
+			UpdatedAt:    time.Now(),
+			Name:         strings.Split(id.Email.StringValue(), "@")[0],
+			Email:        id.Email,
+			Status:       serviceaccounttypes.ServiceAccountStatusActive,
+			OrgID:        id.OrgID,
+		}
+		sa, err = serviceaccounttypes.NewServiceAccountWithRoles(created, nil), s.sas.Create(ctx, id.OrgID, created)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	extra := map[string]valuer.UUID{}
+	for _, r := range sa.ServiceAccountRoles {
+		if r.Role != nil {
+			extra[r.Role.Name] = r.RoleID
+		}
+	}
+
+	for _, name := range roles {
+		if _, ok := extra[name]; !ok {
+			if _, err := s.sas.SetRoleByName(ctx, id.OrgID, id.ServiceAccountID, name); err != nil {
+				return err
+			}
+		}
+
+		delete(extra, name)
+	}
+
+	for _, roleID := range extra {
+		if err := s.sas.DeleteRole(ctx, id.OrgID, id.ServiceAccountID, roleID); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
