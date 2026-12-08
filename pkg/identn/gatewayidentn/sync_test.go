@@ -2,6 +2,7 @@ package gatewayidentn
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -9,9 +10,11 @@ import (
 
 	"github.com/SigNoz/signoz/pkg/authz"
 	"github.com/SigNoz/signoz/pkg/errors"
+	"github.com/SigNoz/signoz/pkg/modules/serviceaccount"
 	"github.com/SigNoz/signoz/pkg/modules/user"
 	"github.com/SigNoz/signoz/pkg/types"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
+	"github.com/SigNoz/signoz/pkg/types/serviceaccounttypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
 )
 
@@ -85,8 +88,67 @@ func TestSync(t *testing.T) {
 	assert.Equal(t, [][2][]string{{{"tampered"}, {"signoz-editor"}}}, az.grants, "changed roles are regranted")
 	assert.Equal(t, []string{"signoz-editor"}, users.roles[sub])
 	assert.Len(t, users.created, 1)
+}
 
-	sa := authtypes.NewPrincipalServiceAccountIdentity(valuer.GenerateUUID(), org, valuer.Email{}, authtypes.IdentNProviderGateway)
-	require.NoError(t, s.sync(t.Context(), sa, []string{"signoz-admin"}))
-	assert.Len(t, users.created, 1, "service accounts are not synced yet")
+// fakeServiceAccounts is the service_account and service_account_role rows;
+// unused methods panic.
+type fakeServiceAccounts struct {
+	serviceaccount.Module
+	sas   map[valuer.UUID]*serviceaccounttypes.ServiceAccountWithRoles
+	roles map[string]valuer.UUID // role IDs by name
+}
+
+func (f *fakeServiceAccounts) GetWithRoles(_ context.Context, _, id valuer.UUID) (*serviceaccounttypes.ServiceAccountWithRoles, error) {
+	sa, ok := f.sas[id]
+	if !ok {
+		return nil, errors.New(errors.TypeNotFound, errors.CodeNotFound, "service account not found")
+	}
+
+	return sa, nil
+}
+
+func (f *fakeServiceAccounts) Create(_ context.Context, _ valuer.UUID, sa *serviceaccounttypes.ServiceAccount) error {
+	f.sas[sa.ID] = serviceaccounttypes.NewServiceAccountWithRoles(sa, nil)
+
+	return nil
+}
+
+func (f *fakeServiceAccounts) SetRoleByName(_ context.Context, _, id valuer.UUID, name string) (*serviceaccounttypes.ServiceAccountRole, error) {
+	r := &serviceaccounttypes.ServiceAccountRole{RoleID: f.roles[name], Role: &authtypes.Role{Name: name}}
+	f.sas[id].ServiceAccountRoles = append(f.sas[id].ServiceAccountRoles, r)
+
+	return r, nil
+}
+
+func (f *fakeServiceAccounts) DeleteRole(_ context.Context, _, id, roleID valuer.UUID) error {
+	f.sas[id].ServiceAccountRoles = slices.DeleteFunc(f.sas[id].ServiceAccountRoles, func(r *serviceaccounttypes.ServiceAccountRole) bool { return r.RoleID == roleID })
+
+	return nil
+}
+
+func (f *fakeServiceAccounts) names(id valuer.UUID) []string {
+	var names []string
+	for _, r := range f.sas[id].ServiceAccountRoles {
+		names = append(names, r.Role.Name)
+	}
+	slices.Sort(names)
+
+	return names
+}
+
+func TestSync_ServiceAccount(t *testing.T) {
+	sas := &fakeServiceAccounts{sas: map[valuer.UUID]*serviceaccounttypes.ServiceAccountWithRoles{},
+		roles: map[string]valuer.UUID{"signoz-admin": valuer.GenerateUUID(), "signoz-viewer": valuer.GenerateUUID()}}
+	s := &syncer{sas: sas, seen: map[string]string{}}
+	sub, org := valuer.GenerateUUID(), valuer.GenerateUUID()
+	id := authtypes.NewPrincipalServiceAccountIdentity(sub, org, valuer.MustNewEmail("ci@signozserviceaccount.com"), authtypes.IdentNProviderGateway)
+
+	require.NoError(t, s.sync(t.Context(), id, []string{"signoz-admin"}))
+	require.Contains(t, sas.sas, sub, "first sight creates the service account with the token's ID")
+	assert.Equal(t, "ci", sas.sas[sub].Name)
+	assert.Equal(t, []string{"signoz-admin"}, sas.names(sub))
+
+	s.seen = map[string]string{}
+	require.NoError(t, s.sync(t.Context(), id, []string{"signoz-viewer"}))
+	assert.Equal(t, []string{"signoz-viewer"}, sas.names(sub), "changed roles are set and the old ones revoked")
 }
