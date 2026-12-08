@@ -80,8 +80,15 @@ func newConfig() factory.Config {
 }
 
 func (c Config) Validate() error {
-	if c.Gateway.Enabled && c.Gateway.KeysDir == "" {
-		return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::gateway::keys_dir is required when identn::gateway is enabled")
+	if c.Gateway.Enabled {
+		if c.Gateway.KeysDir == "" {
+			return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::gateway::keys_dir is required when identn::gateway is enabled")
+		}
+
+		// api-gateway checks tokens and API keys, so SigNoz's own must be off.
+		if c.Tokenizer.Enabled || c.APIKeyConfig.Enabled {
+			return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::tokenizer and identn::apikey must be disabled when identn::gateway is enabled")
+		}
 	}
 
 	if c.Impersonation.Enabled {
