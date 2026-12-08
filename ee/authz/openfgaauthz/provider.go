@@ -2,6 +2,7 @@ package openfgaauthz
 
 import (
 	"context"
+	"time"
 
 	"github.com/SigNoz/signoz/ee/authz/openfgaserver"
 	"github.com/SigNoz/signoz/pkg/authz"
@@ -11,6 +12,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/factory"
 	"github.com/SigNoz/signoz/pkg/licensing"
 	"github.com/SigNoz/signoz/pkg/sqlstore"
+	"github.com/SigNoz/signoz/pkg/types"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/types/coretypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
@@ -28,6 +30,7 @@ type provider struct {
 	registry           *authtypes.Registry
 	settings           factory.ScopedProviderSettings
 	onBeforeRoleDelete []authz.OnBeforeRoleDelete
+	sqlstore           sqlstore.SQLStore
 }
 
 func NewProviderFactory(sqlstore sqlstore.SQLStore, openfgaSchema []openfgapkgtransformer.ModuleFile, openfgaDataStore storage.OpenFGADatastore, licensing licensing.Licensing, onBeforeRoleDelete []authz.OnBeforeRoleDelete, registry *authtypes.Registry) factory.ProviderFactory[authz.AuthZ, authz.Config] {
@@ -59,11 +62,58 @@ func newOpenfgaProvider(ctx context.Context, settings factory.ProviderSettings, 
 		registry:           registry,
 		settings:           scopedSettings,
 		onBeforeRoleDelete: onBeforeRoleDelete,
+		sqlstore:           sqlstore,
 	}, nil
 }
 
 func (provider *provider) Start(ctx context.Context) error {
+	if provider.config.OpenFGA.Gateway.Address != "" {
+		go provider.seedGateway(ctx)
+	}
+
 	return provider.openfgaServer.Start(ctx)
+}
+
+// seedGateway writes every org's managed role permissions and anonymous grant
+// to api-gateway's OpenFGA, retrying until it succeeds. SigNoz's own store gets
+// them when an org is created and from SQL migrations, and neither reaches
+// api-gateway. Writes skip existing tuples, so this runs on every start.
+func (provider *provider) seedGateway(ctx context.Context) {
+	select {
+	case <-provider.openfgaServer.Healthy():
+	case <-ctx.Done():
+		return
+	}
+
+	for {
+		err := provider.seed(ctx)
+		if err == nil {
+			return
+		}
+
+		provider.settings.Logger().ErrorContext(ctx, "cannot seed managed roles in api-gateway's openfga", errors.Attr(err))
+		select {
+		case <-time.After(10 * time.Second):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (provider *provider) seed(ctx context.Context) error {
+	var orgs []*types.Organization
+	if err := provider.sqlstore.BunDB().NewSelect().Model(&orgs).Column("id").Scan(ctx); err != nil {
+		return err
+	}
+
+	for _, org := range orgs {
+		tuples := append(provider.getManagedRoleTransactionTuples(org.ID), provider.getAnonymousGrantTuples(org.ID)...)
+		if err := provider.Write(ctx, tuples, nil); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (provider *provider) Healthy() <-chan struct{} {
@@ -304,18 +354,22 @@ func (provider *provider) getManagedRoleGrantTuples(orgID valuer.UUID, userID va
 	)
 	tuples = append(tuples, adminTuple...)
 
-	// Grant the admin role to the anonymous user
+	tuples = append(tuples, provider.getAnonymousGrantTuples(orgID)...)
+
+	return tuples
+}
+
+// getAnonymousGrantTuples grants the anonymous role to the anonymous user.
+func (provider *provider) getAnonymousGrantTuples(orgID valuer.UUID) []*openfgav1.TupleKey {
 	anonymousSubject := authtypes.MustNewSubject(coretypes.NewResourceAnonymous(), coretypes.AnonymousUser.String(), orgID, nil)
-	anonymousTuple := authtypes.NewTuples(
+
+	return authtypes.NewTuples(
 		coretypes.NewResourceRole(),
 		anonymousSubject,
 		authtypes.Relation{Verb: coretypes.VerbAssignee},
 		[]coretypes.Selector{coretypes.TypeRole.MustSelector(authtypes.SigNozAnonymousRoleName)},
 		orgID,
 	)
-	tuples = append(tuples, anonymousTuple...)
-
-	return tuples
 }
 
 func (provider *provider) getManagedRoleTransactionTuples(orgID valuer.UUID) []*openfgav1.TupleKey {
