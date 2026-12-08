@@ -159,6 +159,9 @@ func TestSync_ServiceAccount(t *testing.T) {
 type fakeTuples struct {
 	authz.AuthZ
 	tuples map[string]*openfgav1.TupleKey
+	// conflicts is how many writes lose a race: another request writes the
+	// same tuples first, and the write fails.
+	conflicts int
 }
 
 func (f *fakeTuples) ReadTuples(_ context.Context, key *openfgav1.ReadRequestTupleKey) ([]*openfgav1.TupleKey, error) {
@@ -179,6 +182,12 @@ func (f *fakeTuples) Write(_ context.Context, additions, deletions []*openfgav1.
 
 	for _, t := range additions {
 		f.tuples[t.GetUser()+"|"+t.GetObject()] = t
+	}
+
+	if f.conflicts > 0 {
+		f.conflicts--
+
+		return errors.New(errors.TypeInternal, errors.CodeInternal, "transactional write failed due to conflict")
 	}
 
 	return nil
@@ -209,4 +218,9 @@ func TestSync_GrantsOnly(t *testing.T) {
 	sa := authtypes.NewPrincipalServiceAccountIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("bot@acme.io"), authtypes.IdentNProviderGateway)
 	require.NoError(t, s.sync(t.Context(), sa, []string{"signoz-editor"}))
 	assert.Equal(t, []string{"signoz-admin", "signoz-editor"}, roles(), "service accounts are granted the same way")
+
+	az.conflicts = 1
+	racer := authtypes.NewPrincipalUserIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("bob@acme.io"), authtypes.IdentNProviderGateway)
+	require.NoError(t, s.sync(t.Context(), racer, []string{"signoz-viewer"}), "losing a race to write the same grants is not an error")
+	assert.Equal(t, []string{"signoz-admin", "signoz-editor", "signoz-viewer"}, roles())
 }

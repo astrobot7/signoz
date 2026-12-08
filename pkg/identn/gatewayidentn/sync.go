@@ -88,20 +88,31 @@ func (s *syncer) syncGrants(ctx context.Context, id *authtypes.Identity, roles [
 	}
 
 	subject := authtypes.MustNewSubject(resource, selector.StringValue(), id.OrgID, nil)
-	existing, err := s.authz.ReadTuples(ctx, &openfgav1.ReadRequestTupleKey{User: subject, Relation: coretypes.VerbAssignee.StringValue(), Object: coretypes.TypeRole.StringValue() + ":"})
-	if err != nil {
-		return err
-	}
-
 	selectors := make([]coretypes.Selector, 0, len(roles))
 	for _, name := range roles {
 		selectors = append(selectors, coretypes.TypeRole.MustSelector(name))
 	}
 
 	desired := authtypes.NewTuples(coretypes.NewResourceRole(), subject, authtypes.Relation{Verb: coretypes.VerbAssignee}, selectors, id.OrgID)
-	additions, deletions := authtypes.DiffTuples(existing, desired)
 
-	return s.authz.Write(ctx, additions, deletions)
+	// A new user's first page load sends many requests at once, and their
+	// writes of the same grants conflict in OpenFGA; the retry reads what the
+	// winner wrote.
+	var err error
+	for range 2 {
+		var existing []*openfgav1.TupleKey
+		existing, err = s.authz.ReadTuples(ctx, &openfgav1.ReadRequestTupleKey{User: subject, Relation: coretypes.VerbAssignee.StringValue(), Object: coretypes.TypeRole.StringValue() + ":"})
+		if err != nil {
+			return err
+		}
+
+		additions, deletions := authtypes.DiffTuples(existing, desired)
+		if err = s.authz.Write(ctx, additions, deletions); err == nil {
+			return nil
+		}
+	}
+
+	return err
 }
 
 func (s *syncer) syncUser(ctx context.Context, id *authtypes.Identity, roles []string) error {
