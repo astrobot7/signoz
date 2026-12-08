@@ -3,6 +3,7 @@ package gatewayidentn
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -16,6 +17,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/types/serviceaccounttypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
+	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 )
 
 // fakeUsers is the users table and user_role rows; unused methods panic.
@@ -151,4 +153,60 @@ func TestSync_ServiceAccount(t *testing.T) {
 	s.seen = map[string]string{}
 	require.NoError(t, s.sync(t.Context(), id, []string{"signoz-viewer"}))
 	assert.Equal(t, []string{"signoz-viewer"}, sas.names(sub), "changed roles are set and the old ones revoked")
+}
+
+// fakeTuples is OpenFGA's tuple store.
+type fakeTuples struct {
+	authz.AuthZ
+	tuples map[string]*openfgav1.TupleKey
+}
+
+func (f *fakeTuples) ReadTuples(_ context.Context, key *openfgav1.ReadRequestTupleKey) ([]*openfgav1.TupleKey, error) {
+	var out []*openfgav1.TupleKey
+	for _, t := range f.tuples {
+		if t.GetUser() == key.GetUser() && t.GetRelation() == key.GetRelation() && strings.HasPrefix(t.GetObject(), key.GetObject()) {
+			out = append(out, t)
+		}
+	}
+
+	return out, nil
+}
+
+func (f *fakeTuples) Write(_ context.Context, additions, deletions []*openfgav1.TupleKey) error {
+	for _, t := range deletions {
+		delete(f.tuples, t.GetUser()+"|"+t.GetObject())
+	}
+
+	for _, t := range additions {
+		f.tuples[t.GetUser()+"|"+t.GetObject()] = t
+	}
+
+	return nil
+}
+
+func TestSync_GrantsOnly(t *testing.T) {
+	az := &fakeTuples{tuples: map[string]*openfgav1.TupleKey{}}
+	s := &syncer{authz: az, grantsOnly: true, seen: map[string]string{}} // nil users and service accounts: touching them panics
+	org := valuer.GenerateUUID()
+	user := authtypes.NewPrincipalUserIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("ada@acme.io"), authtypes.IdentNProviderGateway)
+
+	roles := func() []string {
+		var names []string
+		for _, t := range az.tuples {
+			names = append(names, t.GetObject()[strings.LastIndex(t.GetObject(), "/")+1:])
+		}
+		slices.Sort(names)
+
+		return names
+	}
+
+	require.NoError(t, s.sync(t.Context(), user, []string{"signoz-viewer"}))
+	assert.Equal(t, []string{"signoz-viewer"}, roles(), "first sight grants the token's roles")
+
+	require.NoError(t, s.sync(t.Context(), user, []string{"signoz-admin"}))
+	assert.Equal(t, []string{"signoz-admin"}, roles(), "a role change replaces the grant")
+
+	sa := authtypes.NewPrincipalServiceAccountIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("bot@acme.io"), authtypes.IdentNProviderGateway)
+	require.NoError(t, s.sync(t.Context(), sa, []string{"signoz-editor"}))
+	assert.Equal(t, []string{"signoz-admin", "signoz-editor"}, roles(), "service accounts are granted the same way")
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/types/coretypes"
 	"github.com/SigNoz/signoz/pkg/types/serviceaccounttypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
+	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 )
 
 // syncer keeps the users table and OpenFGA in line with the identities
@@ -26,6 +27,11 @@ type syncer struct {
 	setter user.Setter
 	authz  authz.AuthZ
 	sas    serviceaccount.Module
+
+	// grantsOnly is set when the tuples live in api-gateway's OpenFGA, which
+	// also owns the users and service accounts: only role grants are synced,
+	// and SigNoz's users and service accounts tables are left alone.
+	grantsOnly bool
 
 	mu   sync.Mutex
 	seen map[string]string // user or service account ID to the roles last synced
@@ -52,10 +58,12 @@ func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []strin
 	}
 
 	var err error
-	switch id.Principal {
-	case authtypes.PrincipalUser:
+	switch {
+	case s.grantsOnly:
+		err = s.syncGrants(ctx, id, roles)
+	case id.Principal == authtypes.PrincipalUser:
 		err = s.syncUser(ctx, id, roles)
-	case authtypes.PrincipalServiceAccount:
+	case id.Principal == authtypes.PrincipalServiceAccount:
 		err = s.syncServiceAccount(ctx, id, roles)
 	default:
 		return nil
@@ -70,6 +78,30 @@ func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []strin
 	s.mu.Unlock()
 
 	return nil
+}
+
+// syncGrants makes the subject's role grants in OpenFGA match the token's roles.
+func (s *syncer) syncGrants(ctx context.Context, id *authtypes.Identity, roles []string) error {
+	resource, selector := coretypes.NewResourceUser(), id.UserID
+	if id.Principal == authtypes.PrincipalServiceAccount {
+		resource, selector = coretypes.NewResourceServiceAccount(), id.ServiceAccountID
+	}
+
+	subject := authtypes.MustNewSubject(resource, selector.StringValue(), id.OrgID, nil)
+	existing, err := s.authz.ReadTuples(ctx, &openfgav1.ReadRequestTupleKey{User: subject, Relation: coretypes.VerbAssignee.StringValue(), Object: coretypes.TypeRole.StringValue() + ":"})
+	if err != nil {
+		return err
+	}
+
+	selectors := make([]coretypes.Selector, 0, len(roles))
+	for _, name := range roles {
+		selectors = append(selectors, coretypes.TypeRole.MustSelector(name))
+	}
+
+	desired := authtypes.NewTuples(coretypes.NewResourceRole(), subject, authtypes.Relation{Verb: coretypes.VerbAssignee}, selectors, id.OrgID)
+	additions, deletions := authtypes.DiffTuples(existing, desired)
+
+	return s.authz.Write(ctx, additions, deletions)
 }
 
 func (s *syncer) syncUser(ctx context.Context, id *authtypes.Identity, roles []string) error {
