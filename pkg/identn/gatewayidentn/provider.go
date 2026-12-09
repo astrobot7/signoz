@@ -24,6 +24,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/modules/serviceaccount"
 	"github.com/SigNoz/signoz/pkg/modules/user"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
+	"github.com/SigNoz/signoz/pkg/types/coretypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
 )
 
@@ -130,10 +131,17 @@ func (provider *provider) GetIdentity(r *http.Request) (*authtypes.Identity, err
 		return nil, errors.Wrapf(err, errors.TypeUnauthenticated, errors.CodeUnauthenticated, "invalid gateway identity org")
 	}
 
-	var email valuer.Email
-	if c.Email != "" {
-		if email, err = valuer.NewEmail(c.Email); err != nil {
-			return nil, errors.Wrapf(err, errors.TypeUnauthenticated, errors.CodeUnauthenticated, "invalid gateway identity email")
+	// The synced user or service account is named after the email, and rows
+	// without one can't be read back.
+	email, err := valuer.NewEmail(c.Email)
+	if err != nil {
+		return nil, errors.Wrapf(err, errors.TypeUnauthenticated, errors.CodeUnauthenticated, "invalid gateway identity email")
+	}
+
+	// Checked here because syncing panics on an invalid role name.
+	for _, role := range c.Roles {
+		if _, err := coretypes.TypeRole.Selector(role); err != nil {
+			return nil, errors.Wrapf(err, errors.TypeUnauthenticated, errors.CodeUnauthenticated, "invalid gateway identity role %q", role)
 		}
 	}
 

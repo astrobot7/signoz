@@ -61,7 +61,9 @@ func TestGetIdentity(t *testing.T) {
 		want  authtypes.Principal
 	}{
 		{"User_Resolves", sign(nil), "T1.us.signoz.cloud:443", authtypes.PrincipalUser},
-		{"ServiceAccount_Resolves", sign(func(c *claims, _ *jwt.Token) { c.Principal = "service_account"; c.Email = "" }), "t1.us.signoz.cloud", authtypes.PrincipalServiceAccount},
+		{"ServiceAccount_Resolves", sign(func(c *claims, _ *jwt.Token) { c.Principal = "service_account" }), "t1.us.signoz.cloud", authtypes.PrincipalServiceAccount},
+		{"NoEmail_Rejected", sign(func(c *claims, _ *jwt.Token) { c.Principal = "service_account"; c.Email = "" }), "t1.us.signoz.cloud", authtypes.Principal{}},
+		{"InvalidRole_Rejected", sign(func(c *claims, _ *jwt.Token) { c.Roles = []string{"Admin"} }), "t1.us.signoz.cloud", authtypes.Principal{}},
 		{"OtherTenantHost_Rejected", sign(nil), "t2.us.signoz.cloud", authtypes.Principal{}},
 		{"Expired_Rejected", sign(func(c *claims, _ *jwt.Token) { c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Minute)) }), "t1.us.signoz.cloud", authtypes.Principal{}},
 		{"UnknownKey_Rejected", sign(func(_ *claims, tok *jwt.Token) { tok.Header["kid"] = "nope" }), "t1.us.signoz.cloud", authtypes.Principal{}},
