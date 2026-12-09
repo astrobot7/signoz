@@ -96,3 +96,44 @@ func TestGetIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestGetIdentity_KeyAddedLater(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) ed25519.PrivateKey {
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		der, err := x509.MarshalPKIXPublicKey(pub)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), 0o600))
+
+		return key
+	}
+
+	write("old.pem")
+	p, err := New(identn.GatewayConfig{Enabled: true, Header: "X-Signoz-Identity", KeysDir: dir, Issuer: "api-gateway"})
+	require.NoError(t, err)
+
+	next := write("next.pem")
+	sum := sha256.Sum256(next.Public().(ed25519.PublicKey))
+	tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, &claims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer: "api-gateway", Audience: jwt.ClaimStrings{"t1.us.signoz.cloud"}, Subject: "0196a0b8-0000-7000-8000-000000000001",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute)),
+		},
+		Org: "0196a0b8-0000-7000-8000-000000000002", Email: "a@b.io", Principal: "user",
+	})
+	tok.Header["kid"] = hex.EncodeToString(sum[:8])
+	signed, err := tok.SignedString(next)
+	require.NoError(t, err)
+
+	r := httptest.NewRequest("GET", "/api/v1/dashboards", nil)
+	r.Host = "t1.us.signoz.cloud"
+	r.Header.Set("X-Signoz-Identity", signed)
+
+	_, err = p.GetIdentity(r)
+	assert.Error(t, err, "keys were just loaded, so an unknown key ID doesn't reread them yet")
+
+	p.loaded = time.Now().Add(-reloadEvery)
+	_, err = p.GetIdentity(r)
+	assert.NoError(t, err, "the key added since is picked up")
+}

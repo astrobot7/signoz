@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 
@@ -32,10 +34,16 @@ import (
 
 type provider struct {
 	config identn.GatewayConfig
-	keys   map[string]ed25519.PublicKey // by key ID
-	syncer *syncer                      // nil skips syncing users and roles
+	syncer *syncer // nil skips syncing users and roles
 	logger *slog.Logger
+
+	mu     sync.Mutex
+	keys   map[string]ed25519.PublicKey // by key ID
+	loaded time.Time
 }
+
+// reloadEvery limits how often a token with an unknown key ID rereads the keys.
+const reloadEvery = 10 * time.Second
 
 type claims struct {
 	jwt.RegisteredClaims
@@ -60,10 +68,20 @@ func NewFactory(orgGetter organization.Getter, userGetter user.Getter, userSette
 	})
 }
 
-// New loads every *.pem public key in config.KeysDir. A key's ID is the hex of
-// the first 8 bytes of its SHA-256, as api-gateway computes it.
+// New loads the public keys in config.KeysDir.
 func New(config identn.GatewayConfig) (*provider, error) {
-	files, err := filepath.Glob(filepath.Join(config.KeysDir, "*.pem"))
+	keys, err := loadKeys(config.KeysDir)
+	if err != nil {
+		return nil, err
+	}
+
+	return &provider{config: config, keys: keys, loaded: time.Now()}, nil
+}
+
+// loadKeys reads every *.pem public key in dir. A key's ID is the hex of the
+// first 8 bytes of its SHA-256, as api-gateway computes it.
+func loadKeys(dir string) (map[string]ed25519.PublicKey, error) {
+	files, err := filepath.Glob(filepath.Join(dir, "*.pem"))
 	if err != nil {
 		return nil, errors.Wrapf(err, errors.TypeInvalidInput, errors.CodeInvalidInput, "list gateway keys")
 	}
@@ -91,10 +109,31 @@ func New(config identn.GatewayConfig) (*provider, error) {
 	}
 
 	if len(keys) == 0 {
-		return nil, errors.Newf(errors.TypeInvalidInput, errors.CodeInvalidInput, "no gateway keys in %q", config.KeysDir)
+		return nil, errors.Newf(errors.TypeInvalidInput, errors.CodeInvalidInput, "no gateway keys in %q", dir)
 	}
 
-	return &provider{config: config, keys: keys}, nil
+	return keys, nil
+}
+
+// key finds a key by ID. An unknown ID rereads the directory, so a key added
+// to it, such as the next one in a rotation, works without a restart.
+func (provider *provider) key(kid string) (ed25519.PublicKey, bool) {
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+
+	if key, ok := provider.keys[kid]; ok || time.Since(provider.loaded) < reloadEvery {
+		return key, ok
+	}
+
+	// A failed read keeps the keys already loaded.
+	if keys, err := loadKeys(provider.config.KeysDir); err == nil {
+		provider.keys = keys
+	}
+
+	provider.loaded = time.Now()
+	key, ok := provider.keys[kid]
+
+	return key, ok
 }
 
 func (provider *provider) Name() authtypes.IdentNProvider {
@@ -109,7 +148,7 @@ func (provider *provider) GetIdentity(r *http.Request) (*authtypes.Identity, err
 	var c claims
 	_, err := jwt.ParseWithClaims(r.Header.Get(provider.config.Header), &c, func(t *jwt.Token) (any, error) {
 		kid, _ := t.Header["kid"].(string)
-		if key, ok := provider.keys[kid]; ok {
+		if key, ok := provider.key(kid); ok {
 			return key, nil
 		}
 
