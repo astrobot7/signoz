@@ -196,6 +196,9 @@ func (s *syncer) syncServiceAccount(ctx context.Context, id *authtypes.Identity,
 			OrgID:        id.OrgID,
 		}
 		sa, err = serviceaccounttypes.NewServiceAccountWithRoles(created, nil), s.sas.Create(ctx, id.OrgID, created)
+		if err != nil && errors.Ast(err, errors.TypeAlreadyExists) { // another replica got there first
+			sa, err = s.sas.GetWithRoles(ctx, id.OrgID, id.ServiceAccountID)
+		}
 	}
 
 	if err != nil {

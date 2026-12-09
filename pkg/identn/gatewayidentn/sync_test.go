@@ -99,6 +99,9 @@ type fakeServiceAccounts struct {
 	serviceaccount.Module
 	sas   map[valuer.UUID]*serviceaccounttypes.ServiceAccountWithRoles
 	roles map[string]valuer.UUID // role IDs by name
+	// racing makes the next create lose to another request creating the same
+	// service account.
+	racing bool
 }
 
 func (f *fakeServiceAccounts) GetWithRoles(_ context.Context, _, id valuer.UUID) (*serviceaccounttypes.ServiceAccountWithRoles, error) {
@@ -112,6 +115,11 @@ func (f *fakeServiceAccounts) GetWithRoles(_ context.Context, _, id valuer.UUID)
 
 func (f *fakeServiceAccounts) Create(_ context.Context, _ valuer.UUID, sa *serviceaccounttypes.ServiceAccount) error {
 	f.sas[sa.ID] = serviceaccounttypes.NewServiceAccountWithRoles(sa, nil)
+	if f.racing {
+		f.racing = false
+
+		return errors.New(errors.TypeAlreadyExists, errors.CodeAlreadyExists, "service account already exists")
+	}
 
 	return nil
 }
@@ -154,6 +162,11 @@ func TestSync_ServiceAccount(t *testing.T) {
 	s.seen = map[string]synced{}
 	require.NoError(t, s.sync(t.Context(), id, []string{"signoz-viewer"}))
 	assert.Equal(t, []string{"signoz-viewer"}, sas.names(sub), "changed roles are set and the old ones revoked")
+
+	sas.racing = true
+	racer := authtypes.NewPrincipalServiceAccountIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("cd@signozserviceaccount.com"), authtypes.IdentNProviderGateway)
+	require.NoError(t, s.sync(t.Context(), racer, []string{"signoz-admin"}), "losing the create to another request is not an error")
+	assert.Equal(t, []string{"signoz-admin"}, sas.names(racer.ServiceAccountID))
 }
 
 // fakeTuples is OpenFGA's tuple store.
