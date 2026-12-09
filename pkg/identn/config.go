@@ -14,6 +14,23 @@ type Config struct {
 
 	// Config for impersonation identN resolver
 	Impersonation ImpersonationConfig `mapstructure:"impersonation"`
+
+	// Config for the identN resolver that trusts api-gateway's signed identity
+	Gateway GatewayConfig `mapstructure:"gateway"`
+}
+
+type GatewayConfig struct {
+	// Toggles the identN resolver
+	Enabled bool `mapstructure:"enabled"`
+
+	// Header carrying the signed identity token
+	Header string `mapstructure:"header"`
+
+	// Directory of PEM Ed25519 public keys api-gateway signs with
+	KeysDir string `mapstructure:"keys_dir"`
+
+	// Expected token issuer
+	Issuer string `mapstructure:"issuer"`
 }
 
 type ImpersonationConfig struct {
@@ -54,10 +71,31 @@ func newConfig() factory.Config {
 		Impersonation: ImpersonationConfig{
 			Enabled: false,
 		},
+		Gateway: GatewayConfig{
+			Enabled: false,
+			Header:  "X-Signoz-Identity",
+			Issuer:  "api-gateway",
+		},
 	}
 }
 
 func (c Config) Validate() error {
+	if c.Gateway.Enabled {
+		if c.Gateway.KeysDir == "" {
+			return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::gateway::keys_dir is required when identn::gateway is enabled")
+		}
+
+		// api-gateway checks tokens and API keys, so SigNoz's own must be off.
+		if c.Tokenizer.Enabled || c.APIKeyConfig.Enabled {
+			return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::tokenizer and identn::apikey must be disabled when identn::gateway is enabled")
+		}
+
+		// Impersonation is resolved first and would make every request root.
+		if c.Impersonation.Enabled {
+			return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::impersonation cannot be enabled if identn::gateway is enabled")
+		}
+	}
+
 	if c.Impersonation.Enabled {
 		if c.Tokenizer.Enabled {
 			return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::impersonation cannot be enabled if identn::tokenizer is enabled")

@@ -51,8 +51,9 @@ func (provider *provider) GetConfig(context.Context) *globaltypes.Config {
 			aiAssistantURL,
 		),
 		globaltypes.NewIdentNConfig(
-			globaltypes.TokenizerConfig{Enabled: provider.identNConfig.Tokenizer.Enabled},
-			globaltypes.APIKeyConfig{Enabled: provider.identNConfig.APIKeyConfig.Enabled},
+			// With identn::gateway, api-gateway accepts the tokens and API keys.
+			globaltypes.TokenizerConfig{Enabled: provider.identNConfig.Tokenizer.Enabled || provider.identNConfig.Gateway.Enabled},
+			globaltypes.APIKeyConfig{Enabled: provider.identNConfig.APIKeyConfig.Enabled || provider.identNConfig.Gateway.Enabled},
 			globaltypes.ImpersonationConfig{Enabled: provider.identNConfig.Impersonation.Enabled},
 		),
 	)

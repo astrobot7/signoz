@@ -420,6 +420,17 @@ identn:
   impersonation:
     # toggle impersonation identN, when enabled, all requests will impersonate the root user
     enabled: false
+  gateway:
+    # toggle the identN that trusts the identity an auth proxy (such as SigNoz Cloud's api-gateway) signs;
+    # tokenizer and apikey must be disabled with it, as the proxy checks tokens and API keys
+    enabled: false
+    # header carrying the signed identity token
+    header: X-Signoz-Identity
+    # directory of PEM Ed25519 public keys the proxy signs with, required when enabled;
+    # a token with an unknown key ID rereads it, so a key added for rotation needs no restart
+    keys_dir: ""
+    # expected token issuer
+    issuer: api-gateway
 
 ##################### Service Account #####################
 serviceaccount:
@@ -518,6 +529,16 @@ authz:
   openfga:
     # maximum tuples allowed per openfga write operation.
     max_tuples_per_write: 300
+    gateway:
+      # api-gateway's openfga grpc address; empty runs openfga embedded. Needs identn::gateway enabled.
+      # Its openfga must allow max_tuples_per_write per write (stock openfga allows 100; api-gateway's 300).
+      address: ""
+      # this deployment's store, its name in api-gateway
+      store: ""
+      # projected service account token, for the api-gateway audience, sent with every call
+      token_file: /var/run/secrets/api-gateway/token
+      # ca verifying api-gateway's certificate; empty connects without tls and sends the token in plaintext
+      ca_file: ""
 
 ##################### Meter Reporter #####################
 meterreporter:
