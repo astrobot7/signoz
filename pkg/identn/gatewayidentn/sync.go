@@ -29,8 +29,8 @@ type syncer struct {
 	sas    serviceaccount.Module
 
 	// grantsOnly is set when the tuples live in api-gateway's OpenFGA, which
-	// also owns the users and service accounts: only role grants are synced,
-	// and SigNoz's users and service accounts tables are left alone.
+	// also owns the users and service accounts: role grants are synced, users
+	// get a row without roles, and service accounts none.
 	grantsOnly bool
 
 	mu   sync.Mutex
@@ -72,6 +72,9 @@ func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []strin
 	switch {
 	case s.grantsOnly:
 		err = s.syncGrants(ctx, id, roles)
+		if err == nil && id.Principal == authtypes.PrincipalUser {
+			err = s.userRow(ctx, id)
+		}
 	case id.Principal == authtypes.PrincipalUser:
 		err = s.syncUser(ctx, id, roles)
 	case id.Principal == authtypes.PrincipalServiceAccount:
@@ -138,13 +141,43 @@ func (s *syncer) syncUser(ctx context.Context, id *authtypes.Identity, roles []s
 	return err
 }
 
-func (s *syncer) create(ctx context.Context, id *authtypes.Identity, roles []string) error {
-	u, err := types.NewUser(strings.Split(id.Email.StringValue(), "@")[0], id.Email, id.OrgID, types.UserStatusActive)
+// userRow creates a user's row without roles: preferences and dashboard pins,
+// which SigNoz still serves, reference it.
+func (s *syncer) userRow(ctx context.Context, id *authtypes.Identity) error {
+	_, err := s.getter.GetUserByOrgIDAndID(ctx, id.OrgID, id.UserID)
+	if err == nil || !errors.Ast(err, errors.TypeNotFound) {
+		return err
+	}
+
+	u, err := newUser(id)
 	if err != nil {
 		return err
 	}
 
+	err = s.setter.CreateUser(ctx, u)
+	if err != nil && errors.Ast(err, errors.TypeAlreadyExists) { // another replica got there first
+		_, err = s.getter.GetUserByOrgIDAndID(ctx, id.OrgID, id.UserID)
+	}
+
+	return err
+}
+
+func newUser(id *authtypes.Identity) (*types.User, error) {
+	u, err := types.NewUser(strings.Split(id.Email.StringValue(), "@")[0], id.Email, id.OrgID, types.UserStatusActive)
+	if err != nil {
+		return nil, err
+	}
+
 	u.ID = id.UserID
+
+	return u, nil
+}
+
+func (s *syncer) create(ctx context.Context, id *authtypes.Identity, roles []string) error {
+	u, err := newUser(id)
+	if err != nil {
+		return err
+	}
 
 	err = s.setter.CreateUser(ctx, u, user.WithRoleNames(roles))
 	if err != nil && errors.Ast(err, errors.TypeAlreadyExists) { // another replica got there first

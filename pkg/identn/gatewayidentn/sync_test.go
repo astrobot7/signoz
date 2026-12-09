@@ -209,7 +209,8 @@ func (f *fakeTuples) Write(_ context.Context, additions, deletions []*openfgav1.
 
 func TestSync_GrantsOnly(t *testing.T) {
 	az := &fakeTuples{tuples: map[string]*openfgav1.TupleKey{}}
-	s := &syncer{authz: az, grantsOnly: true, seen: map[string]synced{}} // nil users and service accounts: touching them panics
+	users := &fakeUsers{roles: map[valuer.UUID][]string{}}
+	s := &syncer{authz: az, getter: users, setter: users, grantsOnly: true, seen: map[string]synced{}} // nil service accounts: touching them panics
 	org := valuer.GenerateUUID()
 	user := authtypes.NewPrincipalUserIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("ada@acme.io"), authtypes.IdentNProviderGateway)
 
@@ -225,6 +226,8 @@ func TestSync_GrantsOnly(t *testing.T) {
 
 	require.NoError(t, s.sync(t.Context(), user, []string{"signoz-viewer"}))
 	assert.Equal(t, []string{"signoz-viewer"}, roles(), "first sight grants the token's roles")
+	require.Contains(t, users.roles, user.UserID, "and creates the user's row")
+	assert.Empty(t, users.roles[user.UserID], "without roles")
 
 	require.NoError(t, s.sync(t.Context(), user, []string{"signoz-admin"}))
 	assert.Equal(t, []string{"signoz-admin"}, roles(), "a role change replaces the grant")
@@ -232,13 +235,14 @@ func TestSync_GrantsOnly(t *testing.T) {
 	sa := authtypes.NewPrincipalServiceAccountIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("bot@acme.io"), authtypes.IdentNProviderGateway)
 	require.NoError(t, s.sync(t.Context(), sa, []string{"signoz-editor"}))
 	assert.Equal(t, []string{"signoz-admin", "signoz-editor"}, roles(), "service accounts are granted the same way")
+	assert.Len(t, users.created, 1, "and get no users row")
 
 	az.conflicts = 1
 	racer := authtypes.NewPrincipalUserIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("bob@acme.io"), authtypes.IdentNProviderGateway)
 	require.NoError(t, s.sync(t.Context(), racer, []string{"signoz-viewer"}), "losing a race to write the same grants is not an error")
 	assert.Equal(t, []string{"signoz-admin", "signoz-editor", "signoz-viewer"}, roles())
 
-	other := &syncer{authz: az, grantsOnly: true, seen: map[string]synced{}} // another replica
+	other := &syncer{authz: az, getter: users, setter: users, grantsOnly: true, seen: map[string]synced{}} // another replica
 	require.NoError(t, other.sync(t.Context(), racer, []string{"signoz-editor"}))
 	require.NoError(t, s.sync(t.Context(), racer, []string{"signoz-viewer"}))
 	assert.Equal(t, []string{"signoz-admin", "signoz-editor", "signoz-editor"}, roles(), "this replica's cached sync is still fresh")
