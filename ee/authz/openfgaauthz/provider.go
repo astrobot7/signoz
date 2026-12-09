@@ -31,6 +31,7 @@ type provider struct {
 	settings           factory.ScopedProviderSettings
 	onBeforeRoleDelete []authz.OnBeforeRoleDelete
 	sqlstore           sqlstore.SQLStore
+	stopC              chan struct{}
 }
 
 func NewProviderFactory(sqlstore sqlstore.SQLStore, openfgaSchema []openfgapkgtransformer.ModuleFile, openfgaDataStore storage.OpenFGADatastore, licensing licensing.Licensing, onBeforeRoleDelete []authz.OnBeforeRoleDelete, registry *authtypes.Registry) factory.ProviderFactory[authz.AuthZ, authz.Config] {
@@ -63,6 +64,7 @@ func newOpenfgaProvider(ctx context.Context, settings factory.ProviderSettings, 
 		settings:           scopedSettings,
 		onBeforeRoleDelete: onBeforeRoleDelete,
 		sqlstore:           sqlstore,
+		stopC:              make(chan struct{}),
 	}, nil
 }
 
@@ -83,6 +85,8 @@ func (provider *provider) seedGateway(ctx context.Context) {
 	case <-provider.openfgaServer.Healthy():
 	case <-ctx.Done():
 		return
+	case <-provider.stopC:
+		return
 	}
 
 	for {
@@ -95,6 +99,8 @@ func (provider *provider) seedGateway(ctx context.Context) {
 		select {
 		case <-time.After(10 * time.Second):
 		case <-ctx.Done():
+			return
+		case <-provider.stopC:
 			return
 		}
 	}
@@ -121,6 +127,8 @@ func (provider *provider) Healthy() <-chan struct{} {
 }
 
 func (provider *provider) Stop(ctx context.Context) error {
+	close(provider.stopC)
+
 	return provider.openfgaServer.Stop(ctx)
 }
 
