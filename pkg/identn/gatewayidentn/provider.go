@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/factory"
 	"github.com/SigNoz/signoz/pkg/identn"
+	"github.com/SigNoz/signoz/pkg/modules/organization"
 	"github.com/SigNoz/signoz/pkg/modules/serviceaccount"
 	"github.com/SigNoz/signoz/pkg/modules/user"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
@@ -32,6 +34,7 @@ type provider struct {
 	config identn.GatewayConfig
 	keys   map[string]ed25519.PublicKey // by key ID
 	syncer *syncer                      // nil skips syncing users and roles
+	logger *slog.Logger
 }
 
 type claims struct {
@@ -43,14 +46,15 @@ type claims struct {
 }
 
 // grantsOnly is set when the authz tuples live in api-gateway's OpenFGA.
-func NewFactory(userGetter user.Getter, userSetter user.Setter, authz authz.AuthZ, sas serviceaccount.Module, grantsOnly bool) factory.ProviderFactory[identn.IdentN, identn.Config] {
+func NewFactory(orgGetter organization.Getter, userGetter user.Getter, userSetter user.Setter, authz authz.AuthZ, sas serviceaccount.Module, grantsOnly bool) factory.ProviderFactory[identn.IdentN, identn.Config] {
 	return factory.NewProviderFactory(factory.MustNewName(authtypes.IdentNProviderGateway.StringValue()), func(ctx context.Context, providerSettings factory.ProviderSettings, config identn.Config) (identn.IdentN, error) {
 		p, err := New(config.Gateway)
 		if err != nil {
 			return nil, err
 		}
 
-		p.syncer = &syncer{getter: userGetter, setter: userSetter, authz: authz, sas: sas, grantsOnly: grantsOnly, seen: map[string]synced{}}
+		p.logger = factory.NewScopedProviderSettings(providerSettings, "github.com/SigNoz/signoz/pkg/identn/gatewayidentn").Logger()
+		p.syncer = &syncer{orgs: orgGetter, getter: userGetter, setter: userSetter, authz: authz, sas: sas, grantsOnly: grantsOnly, seen: map[string]synced{}}
 
 		return p, nil
 	})
@@ -157,6 +161,10 @@ func (provider *provider) GetIdentity(r *http.Request) (*authtypes.Identity, err
 
 	if provider.syncer != nil {
 		if err := provider.syncer.sync(r.Context(), id, c.Roles); err != nil {
+			// The identn middleware drops the error and serves the request
+			// unauthenticated, so this is the only trace of it.
+			provider.logger.ErrorContext(r.Context(), "cannot sync gateway identity", slog.String("principal", c.Principal), slog.String("org_id", c.Org), errors.Attr(err))
+
 			return nil, err
 		}
 	}

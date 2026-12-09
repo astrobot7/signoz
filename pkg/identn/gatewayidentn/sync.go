@@ -9,6 +9,7 @@ import (
 
 	"github.com/SigNoz/signoz/pkg/authz"
 	"github.com/SigNoz/signoz/pkg/errors"
+	"github.com/SigNoz/signoz/pkg/modules/organization"
 	"github.com/SigNoz/signoz/pkg/modules/serviceaccount"
 	"github.com/SigNoz/signoz/pkg/modules/user"
 	"github.com/SigNoz/signoz/pkg/types"
@@ -23,6 +24,7 @@ import (
 // api-gateway asserts: other tables reference users, and access checks read
 // role grants from OpenFGA, not from the token.
 type syncer struct {
+	orgs   organization.Getter
 	getter user.Getter
 	setter user.Setter
 	authz  authz.AuthZ
@@ -66,6 +68,15 @@ func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []strin
 	done := ok && last.roles == key && time.Since(last.at) < syncTTL
 	if done {
 		return nil
+	}
+
+	// A token for an org this deployment doesn't have must not write anything.
+	if _, err := s.orgs.Get(ctx, id.OrgID); err != nil {
+		if errors.Ast(err, errors.TypeNotFound) {
+			return errors.Wrapf(err, errors.TypeUnauthenticated, errors.CodeUnauthenticated, "gateway identity org %s is not in this deployment", id.OrgID)
+		}
+
+		return err
 	}
 
 	var err error

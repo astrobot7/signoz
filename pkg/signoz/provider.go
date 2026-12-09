@@ -412,7 +412,7 @@ func NewTokenizerProviderFactories(cache cache.Cache, sqlstore sqlstore.SQLStore
 func NewIdentNProviderFactories(tokenizer tokenizer.Tokenizer, serviceAccount serviceaccount.Module, orgGetter organization.Getter, userGetter user.Getter, userSetter user.Setter, authz authz.AuthZ, authzConfig authz.Config, userConfig user.Config) factory.NamedMap[factory.ProviderFactory[identn.IdentN, identn.Config]] {
 	return factory.MustNewNamedMap(
 		impersonationidentn.NewFactory(orgGetter, userGetter, userConfig),
-		gatewayidentn.NewFactory(userGetter, userSetter, authz, serviceAccount, authzConfig.OpenFGA.Gateway.Address != ""),
+		gatewayidentn.NewFactory(orgGetter, userGetter, userSetter, authz, serviceAccount, authzConfig.OpenFGA.Gateway.Address != ""),
 		tokenizeridentn.NewFactory(tokenizer),
 		apikeyidentn.NewFactory(serviceAccount),
 	)
