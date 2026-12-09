@@ -344,23 +344,39 @@ func (server *Server) ListObjects(ctx context.Context, subject string, relation 
 }
 
 func (server *Server) getOrCreateStore(ctx context.Context, name string) (string, error) {
-	stores, err := server.openfgaServer.ListStores(ctx, &openfgav1.ListStoresRequest{})
+	stores, err := server.openfgaServer.ListStores(ctx, &openfgav1.ListStoresRequest{Name: name})
 	if err != nil {
 		return "", err
 	}
 
-	for _, store := range stores.GetStores() {
-		if store.GetName() == name {
-			return store.Id, nil
+	if id := oldestStore(stores.GetStores()); id != "" {
+		return id, nil
+	}
+
+	if _, err := server.openfgaServer.CreateStore(ctx, &openfgav1.CreateStoreRequest{Name: name}); err != nil {
+		return "", err
+	}
+
+	// Replicas starting together against a shared OpenFGA can each create
+	// one; listing again makes them all pick the same store.
+	stores, err = server.openfgaServer.ListStores(ctx, &openfgav1.ListStoresRequest{Name: name})
+	if err != nil {
+		return "", err
+	}
+
+	return oldestStore(stores.GetStores()), nil
+}
+
+// oldestStore returns the smallest store ID; IDs are ULIDs, so it's the oldest.
+func oldestStore(stores []*openfgav1.Store) string {
+	var id string
+	for _, store := range stores {
+		if id == "" || store.GetId() < id {
+			id = store.GetId()
 		}
 	}
 
-	store, err := server.openfgaServer.CreateStore(ctx, &openfgav1.CreateStoreRequest{Name: name})
-	if err != nil {
-		return "", err
-	}
-
-	return store.Id, nil
+	return id
 }
 
 func (server *Server) getOrCreateModel(ctx context.Context, storeID string) (string, error) {

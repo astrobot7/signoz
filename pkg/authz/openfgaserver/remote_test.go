@@ -65,3 +65,39 @@ func TestRemote(t *testing.T) {
 		assert.Equal(t, "Bearer sa-token", token)
 	}
 }
+
+func TestGetOrCreateStore(t *testing.T) {
+	fga, err := openfgapkgserver.NewServerWithOpts(openfgapkgserver.WithDatastore(memory.New()))
+	require.NoError(t, err)
+	t.Cleanup(fga.Close)
+
+	ctx := context.Background()
+	server := &Server{openfgaServer: fga}
+	create := func(name string) string {
+		store, err := fga.CreateStore(ctx, &openfgav1.CreateStoreRequest{Name: name})
+		require.NoError(t, err)
+
+		return store.GetId()
+	}
+
+	for range 60 { // more than a page of other deployments' stores
+		create("other")
+	}
+	mine := create("dep-one")
+
+	got, err := server.getOrCreateStore(ctx, "dep-one")
+	require.NoError(t, err)
+	assert.Equal(t, mine, got, "the store past the first page is found")
+
+	create("dep-one") // another replica created one too
+	got, err = server.getOrCreateStore(ctx, "dep-one")
+	require.NoError(t, err)
+	assert.Equal(t, mine, got, "every replica picks the oldest")
+
+	created, err := server.getOrCreateStore(ctx, "dep-two")
+	require.NoError(t, err)
+	stores, err := fga.ListStores(ctx, &openfgav1.ListStoresRequest{Name: "dep-two"})
+	require.NoError(t, err)
+	require.Len(t, stores.GetStores(), 1)
+	assert.Equal(t, stores.GetStores()[0].GetId(), created, "a missing store is created")
+}
