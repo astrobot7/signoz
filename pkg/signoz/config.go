@@ -217,6 +217,12 @@ func validateConfig(config Config) error {
 		}
 	}
 
+	// api-gateway's OpenFGA only has grants for the identities api-gateway
+	// asserts; SigNoz's own users would keep theirs in the embedded store.
+	if config.Authz.OpenFGA.Gateway.Address != "" && !config.IdentN.Gateway.Enabled {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "authz::openfga::gateway::address needs identn::gateway enabled")
+	}
+
 	return nil
 }
 

@@ -89,6 +89,11 @@ func (c Config) Validate() error {
 		if c.Tokenizer.Enabled || c.APIKeyConfig.Enabled {
 			return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::tokenizer and identn::apikey must be disabled when identn::gateway is enabled")
 		}
+
+		// Impersonation is resolved first and would make every request root.
+		if c.Impersonation.Enabled {
+			return errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "identn::impersonation cannot be enabled if identn::gateway is enabled")
+		}
 	}
 
 	if c.Impersonation.Enabled {

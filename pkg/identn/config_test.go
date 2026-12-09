@@ -19,6 +19,7 @@ func TestConfigValidate(t *testing.T) {
 		{"GatewayWithoutKeys_Invalid", Config{Gateway: GatewayConfig{Enabled: true}}, false},
 		{"GatewayWithTokenizer_Invalid", Config{Gateway: gateway, Tokenizer: TokenizerConfig{Enabled: true}}, false},
 		{"GatewayWithAPIKey_Invalid", Config{Gateway: gateway, APIKeyConfig: APIKeyConfig{Enabled: true}}, false},
+		{"GatewayWithImpersonation_Invalid", Config{Gateway: gateway, Impersonation: ImpersonationConfig{Enabled: true}}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.valid, tt.c.Validate() == nil)
