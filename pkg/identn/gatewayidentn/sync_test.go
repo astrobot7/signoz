@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,7 +73,7 @@ func (f *fakeAuthZ) ModifyGrant(_ context.Context, _ valuer.UUID, from, to []str
 func TestSync(t *testing.T) {
 	users := &fakeUsers{roles: map[valuer.UUID][]string{}}
 	az := &fakeAuthZ{}
-	s := &syncer{getter: users, setter: users, authz: az, seen: map[string]string{}}
+	s := &syncer{getter: users, setter: users, authz: az, seen: map[string]synced{}}
 	sub, org := valuer.GenerateUUID(), valuer.GenerateUUID()
 	id := authtypes.NewPrincipalUserIdentity(sub, org, valuer.MustNewEmail("ada@acme.io"), authtypes.IdentNProviderGateway)
 
@@ -85,7 +86,7 @@ func TestSync(t *testing.T) {
 	require.NoError(t, s.sync(t.Context(), id, []string{"signoz-viewer"}))
 	assert.Equal(t, []string{"tampered"}, users.roles[sub], "unchanged token roles are cached, no lookup")
 
-	s.seen = map[string]string{}
+	s.seen = map[string]synced{}
 	require.NoError(t, s.sync(t.Context(), id, []string{"signoz-editor"}))
 	assert.Equal(t, [][2][]string{{{"tampered"}, {"signoz-editor"}}}, az.grants, "changed roles are regranted")
 	assert.Equal(t, []string{"signoz-editor"}, users.roles[sub])
@@ -141,7 +142,7 @@ func (f *fakeServiceAccounts) names(id valuer.UUID) []string {
 func TestSync_ServiceAccount(t *testing.T) {
 	sas := &fakeServiceAccounts{sas: map[valuer.UUID]*serviceaccounttypes.ServiceAccountWithRoles{},
 		roles: map[string]valuer.UUID{"signoz-admin": valuer.GenerateUUID(), "signoz-viewer": valuer.GenerateUUID()}}
-	s := &syncer{sas: sas, seen: map[string]string{}}
+	s := &syncer{sas: sas, seen: map[string]synced{}}
 	sub, org := valuer.GenerateUUID(), valuer.GenerateUUID()
 	id := authtypes.NewPrincipalServiceAccountIdentity(sub, org, valuer.MustNewEmail("ci@signozserviceaccount.com"), authtypes.IdentNProviderGateway)
 
@@ -150,7 +151,7 @@ func TestSync_ServiceAccount(t *testing.T) {
 	assert.Equal(t, "ci", sas.sas[sub].Name)
 	assert.Equal(t, []string{"signoz-admin"}, sas.names(sub))
 
-	s.seen = map[string]string{}
+	s.seen = map[string]synced{}
 	require.NoError(t, s.sync(t.Context(), id, []string{"signoz-viewer"}))
 	assert.Equal(t, []string{"signoz-viewer"}, sas.names(sub), "changed roles are set and the old ones revoked")
 }
@@ -195,7 +196,7 @@ func (f *fakeTuples) Write(_ context.Context, additions, deletions []*openfgav1.
 
 func TestSync_GrantsOnly(t *testing.T) {
 	az := &fakeTuples{tuples: map[string]*openfgav1.TupleKey{}}
-	s := &syncer{authz: az, grantsOnly: true, seen: map[string]string{}} // nil users and service accounts: touching them panics
+	s := &syncer{authz: az, grantsOnly: true, seen: map[string]synced{}} // nil users and service accounts: touching them panics
 	org := valuer.GenerateUUID()
 	user := authtypes.NewPrincipalUserIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("ada@acme.io"), authtypes.IdentNProviderGateway)
 
@@ -223,4 +224,13 @@ func TestSync_GrantsOnly(t *testing.T) {
 	racer := authtypes.NewPrincipalUserIdentity(valuer.GenerateUUID(), org, valuer.MustNewEmail("bob@acme.io"), authtypes.IdentNProviderGateway)
 	require.NoError(t, s.sync(t.Context(), racer, []string{"signoz-viewer"}), "losing a race to write the same grants is not an error")
 	assert.Equal(t, []string{"signoz-admin", "signoz-editor", "signoz-viewer"}, roles())
+
+	other := &syncer{authz: az, grantsOnly: true, seen: map[string]synced{}} // another replica
+	require.NoError(t, other.sync(t.Context(), racer, []string{"signoz-editor"}))
+	require.NoError(t, s.sync(t.Context(), racer, []string{"signoz-viewer"}))
+	assert.Equal(t, []string{"signoz-admin", "signoz-editor", "signoz-editor"}, roles(), "this replica's cached sync is still fresh")
+
+	s.seen[racer.UserID.StringValue()] = synced{roles: "signoz-viewer", at: time.Now().Add(-syncTTL)}
+	require.NoError(t, s.sync(t.Context(), racer, []string{"signoz-viewer"}))
+	assert.Equal(t, []string{"signoz-admin", "signoz-editor", "signoz-viewer"}, roles(), "an expired sync reads and fixes the grants")
 }

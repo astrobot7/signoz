@@ -34,8 +34,17 @@ type syncer struct {
 	grantsOnly bool
 
 	mu   sync.Mutex
-	seen map[string]string // user or service account ID to the roles last synced
+	seen map[string]synced // by user or service account ID
 }
+
+// synced is the roles a subject was last synced to. It expires because
+// another replica, or a role edit in the UI, can change the grants after it.
+type synced struct {
+	roles string
+	at    time.Time
+}
+
+const syncTTL = 30 * time.Second
 
 // sync creates the user or service account on first sight, with the token's
 // ID, and makes its roles match the token's.
@@ -51,8 +60,10 @@ func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []strin
 	key := strings.Join(roles, ",")
 
 	s.mu.Lock()
-	done := s.seen[subject] == key
+	last, ok := s.seen[subject]
 	s.mu.Unlock()
+
+	done := ok && last.roles == key && time.Since(last.at) < syncTTL
 	if done {
 		return nil
 	}
@@ -74,7 +85,7 @@ func (s *syncer) sync(ctx context.Context, id *authtypes.Identity, roles []strin
 	}
 
 	s.mu.Lock()
-	s.seen[subject] = key
+	s.seen[subject] = synced{roles: key, at: time.Now()}
 	s.mu.Unlock()
 
 	return nil

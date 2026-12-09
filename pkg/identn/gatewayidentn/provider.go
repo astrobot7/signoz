@@ -50,7 +50,7 @@ func NewFactory(userGetter user.Getter, userSetter user.Setter, authz authz.Auth
 			return nil, err
 		}
 
-		p.syncer = &syncer{getter: userGetter, setter: userSetter, authz: authz, sas: sas, grantsOnly: grantsOnly, seen: map[string]string{}}
+		p.syncer = &syncer{getter: userGetter, setter: userSetter, authz: authz, sas: sas, grantsOnly: grantsOnly, seen: map[string]synced{}}
 
 		return p, nil
 	})
